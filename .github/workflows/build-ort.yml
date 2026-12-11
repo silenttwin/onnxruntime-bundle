@@ -1,0 +1,228 @@
+name: build-ort
+
+on:
+  workflow_dispatch:
+    inputs:
+      ort_ref:
+        description: microsoft/onnxruntime git ref to build (tag or branch)
+        type: string
+        required: true
+        default: v1.32.0
+      ort_version:
+        description: ONNX Runtime version; used for the artifact names and the v<version> tag
+        type: string
+        required: true
+        default: 1.32.0
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: ${{ matrix.id }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - id: linux-x64
+            os: ubuntu-latest
+            lib: onnxruntime/build/Linux/Release/libonnxruntime.so
+            archcheck: >-
+              python -c "import struct,sys;d=open(sys.argv[1],'rb').read(20);m=struct.unpack_from('<H' if d[5]==1 else '>H',d,18)[0];sys.exit(0 if m==0x3e else 1)" "$LIB"
+
+          - id: linux-arm64
+            os: ubuntu-24.04-arm
+            lib: onnxruntime/build/Linux/Release/libonnxruntime.so
+            archcheck: >-
+              python -c "import struct,sys;d=open(sys.argv[1],'rb').read(20);m=struct.unpack_from('<H' if d[5]==1 else '>H',d,18)[0];sys.exit(0 if m==0xb7 else 1)" "$LIB"
+
+          - id: windows-x64
+            os: windows-latest
+            args: '--cmake_generator "Visual Studio 18 2026"'
+            lib: onnxruntime/build/Windows/Release/Release/onnxruntime.dll
+            archcheck: >-
+              python -c "import struct,sys;d=open(sys.argv[1],'rb').read();p=struct.unpack_from('<I',d,0x3c)[0];m=struct.unpack_from('<H',d,p+4)[0];sys.exit(0 if m==0x8664 else 1)" "$LIB"
+
+          - id: windows-arm64
+            os: windows-latest
+            args: '--cmake_generator "Visual Studio 18 2026" --arm64'
+            lib: onnxruntime/build/Windows/Release/Release/onnxruntime.dll
+            archcheck: >-
+              python -c "import struct,sys;d=open(sys.argv[1],'rb').read();p=struct.unpack_from('<I',d,0x3c)[0];m=struct.unpack_from('<H',d,p+4)[0];sys.exit(0 if m==0xaa64 else 1)" "$LIB"
+
+          - id: macos-universal2
+            os: macos-latest
+            args: --cmake_extra_defines 'CMAKE_OSX_ARCHITECTURES=arm64;x86_64'
+            lib: onnxruntime/build/MacOS/Release/libonnxruntime.dylib
+            archcheck: >-
+              python -c "import struct,sys;f=open(sys.argv[1],'rb');h=f.read(8);sys.exit('not a fat/universal binary') if struct.unpack_from('>I',h,0)[0]!=0xcafebabe else None;n=struct.unpack_from('>I',h,4)[0];e=f.read(20*n);c={struct.unpack_from('>I',e,20*i)[0] for i in range(n)};sys.exit(0 if {0x01000007,0x0100000c}<=c else 1)" "$LIB"
+
+    env:
+      ORT_ARGS: >-
+        --update --build
+        --config Release
+        --build_shared_lib
+        --parallel
+        --no_telemetry
+        --compile_no_warning_as_error
+        --skip_tests
+        --skip_submodule_sync
+      LIB: ${{ matrix.lib }}
+
+    steps:
+      - name: Checkout ONNX Runtime
+        uses: actions/checkout@v7
+        with:
+          repository: microsoft/onnxruntime
+          ref: ${{ inputs.ort_ref }}
+          submodules: recursive
+          path: onnxruntime
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Ensure CMake >= 4.2
+        shell: bash
+        run: python -m pip install --upgrade "cmake>=4.2"
+
+      - name: Build
+        shell: bash
+        working-directory: onnxruntime
+        run: |
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            python tools/ci_build/build.py --build_dir "$GITHUB_WORKSPACE/onnxruntime/build/Windows" $ORT_ARGS ${{ matrix.args }}
+          else
+            ./build.sh $ORT_ARGS ${{ matrix.args }}
+          fi
+
+      - name: Verify telemetry-free
+        shell: bash
+        run: |
+          python - "$LIB" <<'PY'
+          import sys
+          data = open(sys.argv[1], "rb").read()
+          found = [m for m in (b"mobile.events.data.microsoft.com",
+                               b"DeveloperTools/.onnxruntime",
+                               b"telemetry_1ds") if m in data]
+          if found:
+              sys.exit("telemetry markers present: %r" % (found,))
+          if b"OrtGetApiBase" not in data:
+              sys.exit("OrtGetApiBase export not found")
+          print("clean:", sys.argv[1], len(data), "bytes")
+          PY
+
+      - name: Verify architecture
+        shell: bash
+        run: ${{ matrix.archcheck }}
+
+      - name: Stage library
+        shell: bash
+        env:
+          ID: ${{ matrix.id }}
+        run: |
+          set -eu
+          mkdir -p out
+          case "$ID" in
+            linux-*)   cp "$LIB" out/libonnxruntime.so ;;
+            windows-*) cp "$LIB" out/onnxruntime.dll ;;
+            macos-*)   cp "$LIB" out/libonnxruntime.dylib ;;
+            *)         exit 1 ;;
+          esac
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: ort-${{ inputs.ort_version }}-${{ matrix.id }}
+          path: out
+          if-no-files-found: error
+
+  assemble:
+    name: Commit, pin and tag libraries
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout this repository
+        uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+
+      - name: Download built libraries
+        uses: actions/download-artifact@v8
+        with:
+          pattern: ort-${{ inputs.ort_version }}-*
+          path: dist
+
+      - name: Compress and place libraries
+        shell: bash
+        env:
+          V: ${{ inputs.ort_version }}
+        run: |
+          go run ./cmd/ortpack \
+            "dist/ort-$V-linux-x64/libonnxruntime.so"           linux/amd64/libonnxruntime.so.mz \
+            "dist/ort-$V-linux-arm64/libonnxruntime.so"         linux/arm64/libonnxruntime.so.mz \
+            "dist/ort-$V-windows-x64/onnxruntime.dll"           windows/amd64/onnxruntime.dll.mz \
+            "dist/ort-$V-windows-arm64/onnxruntime.dll"         windows/arm64/onnxruntime.dll.mz \
+            "dist/ort-$V-macos-universal2/libonnxruntime.dylib" darwin/libonnxruntime.dylib.mz
+
+      - name: Pin submodule versions in go.mod
+        shell: bash
+        env:
+          V: ${{ inputs.ort_version }}
+        run: |
+          set -eu
+          for d in darwin linux/amd64 linux/arm64 windows/amd64 windows/arm64; do
+            go mod edit -require="github.com/silenttwin/onnxruntime-bundle/$d@v$V"
+          done
+
+      - name: Verify the module compiles for every supported platform
+        shell: bash
+        env:
+          V: ${{ inputs.ort_version }}
+        run: |
+          set -eu
+          go work init . darwin linux/amd64 linux/arm64 windows/amd64 windows/arm64
+          for d in darwin linux/amd64 linux/arm64 windows/amd64 windows/arm64; do
+            go work edit -replace="github.com/silenttwin/onnxruntime-bundle/$d@v$V=./$d"
+          done
+          for target in "linux amd64" "linux arm64" "windows amd64" "windows arm64" "darwin amd64" "darwin arm64"; do
+            set -- $target
+            echo "::group::$1/$2"
+            GOOS="$1" GOARCH="$2" go build ./...
+            echo "::endgroup::"
+          done
+
+      - name: Commit, tag, push
+        shell: bash
+        env:
+          V: ${{ inputs.ort_version }}
+          REF: ${{ inputs.ort_ref }}
+        run: |
+          set -eu
+          TAGS="v$V darwin/v$V linux/amd64/v$V linux/arm64/v$V windows/amd64/v$V windows/arm64/v$V"
+          for t in $TAGS; do
+            if [ -n "$(git ls-remote --tags origin "refs/tags/$t")" ]; then
+              echo "::error::tag $t already exists; pass a new ort_version (the module proxy caches tags, so this workflow will not move one)"
+              exit 1
+            fi
+          done
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add go.mod go.sum darwin linux windows
+          git commit -m "onnxruntime $V: telemetry-free builds for all supported platforms" \
+                     -m "Built from microsoft/onnxruntime@$REF by workflow run $GITHUB_RUN_ID."
+          tag_refs=()
+          for t in $TAGS; do
+            git tag "$t"
+            tag_refs+=("refs/tags/$t")
+          done
+          git push origin "HEAD:$GITHUB_REF_NAME" "${tag_refs[@]}"
